@@ -38,7 +38,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve build matrix options
         id: opts
@@ -195,7 +195,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pnpm run android:build -- --verbose --apk --split-per-abi --target ${{ steps.opts.outputs.tauri_targets }}
+          node scripts/tauri-app.mjs --prepare-frontend android build --verbose --apk --split-per-abi --target ${{ steps.opts.outputs.tauri_targets }}
 
       - name: Collect built APK artifacts
         id: collect
@@ -219,7 +219,7 @@ jobs:
           ls -lh dist-apk/
 
       - name: Upload APK to Workflow Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TauriTavern-DualSlot-APK-${{ steps.opts.outputs.version_label }}
           path: dist-apk/*.apk
