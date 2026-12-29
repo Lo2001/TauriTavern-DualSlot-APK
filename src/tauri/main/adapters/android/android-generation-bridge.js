@@ -1,5 +1,7 @@
 // @ts-check
 
+import { isTrustedChildDualSlot } from '../../kernel/dual-slot/dual-slot-identity.js';
+
 /**
  * @param {{ bridgeName: string }} deps
  */
@@ -11,12 +13,26 @@ export function createAndroidGenerationBridge({ bridgeName }) {
 
     const hostWindow = /** @type {any} */ (window);
 
+    function getBridgeObject() {
+        if (hostWindow?.[name]) {
+            return hostWindow[name];
+        }
+        if (isTrustedChildDualSlot()) {
+            try {
+                return hostWindow.top?.[name] ?? null;
+            } catch {
+                return null;
+            }
+        }
+        return null;
+    }
+
     /**
      * @param {string} methodName
      * @returns {any}
      */
     function getMethod(methodName) {
-        const bridge = hostWindow?.[name];
+        const bridge = getBridgeObject();
         if (!bridge) {
             return null;
         }
@@ -32,7 +48,7 @@ export function createAndroidGenerationBridge({ bridgeName }) {
          * @returns {boolean}
          */
         call(methodName, ...args) {
-            const bridge = hostWindow?.[name];
+            const bridge = getBridgeObject();
             // @ts-ignore - dynamic bridge method lookup by contract.
             const method = bridge?.[methodName];
             if (typeof method !== 'function') {
@@ -54,7 +70,7 @@ export function createAndroidGenerationBridge({ bridgeName }) {
          * @returns {any}
          */
         get(methodName, ...args) {
-            const bridge = hostWindow?.[name];
+            const bridge = getBridgeObject();
             // @ts-ignore - dynamic bridge method lookup by contract.
             const method = bridge?.[methodName];
             if (typeof method !== 'function') {

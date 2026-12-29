@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 
+import { invoke, listen } from '../src/tauri-bridge.js';
+import { readByteResponse } from '../src/tauri/main/kernel/byte-protocol.js';
 import {
     getCurrentDualSlotId,
     isSecondaryDualSlot,
@@ -267,3 +270,74 @@ test('secondary slot isolates active character, model, preset, and chat branch p
         assert.equal(overlaidList[1].chat, 'CardB - Main');
     });
 });
+
+test('tauri-bridge prefers window.top.__TAURI__ over hanging child stub and adopts cross-realm ArrayBuffers', async () => {
+    const storage = createMemoryStorage();
+    const topRealm = vm.createContext({});
+    const topArrayBuffer = vm.runInContext('new Uint8Array([65, 66, 67, 10]).buffer', topRealm);
+    assert.equal(topArrayBuffer instanceof ArrayBuffer, false);
+
+    let topInvokeCalls = 0;
+    let unlistenCalled = 0;
+    const topWindow = {
+        Uint8Array: vm.runInContext('Uint8Array', topRealm),
+        __TAURI__: {
+            core: {
+                invoke: async (cmd, args) => {
+                    topInvokeCalls += 1;
+                    if (cmd === 'get_safe_mode_prompt') {
+                        return null;
+                    }
+                    if (cmd === 'read_bytes') {
+                        assert.equal(args.rid, 7);
+                        return topArrayBuffer;
+                    }
+                    throw new Error(`Unexpected command: ${cmd}`);
+                },
+            },
+            event: {
+                listen: async () => () => {
+                    unlistenCalled += 1;
+                },
+            },
+        },
+    };
+    topWindow.top = topWindow;
+
+    const trustedIframe = { id: 'tt-dual-slot-frame-2' };
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        registerTrustedDualSlotFrame(trustedIframe, 2);
+    });
+
+    await withMockBrowserGlobals({ isChildFrame: true, frameElement: trustedIframe, topWindow, storage }, async ({ currentWindow }) => {
+        const pagehideListeners = [];
+        currentWindow.addEventListener = (type, fn) => {
+            if (type === 'pagehide') pagehideListeners.push(fn);
+        };
+        // Simulate Wry injecting a child-frame __TAURI__ whose callbacks never fire on Android!
+        currentWindow.__TAURI__ = {
+            core: {
+                invoke: () => new Promise(() => {}),
+            },
+            event: {
+                listen: () => new Promise(() => {}),
+            },
+        };
+
+        const safeModePrompt = await invoke('get_safe_mode_prompt');
+        assert.equal(safeModePrompt, null);
+
+        const rawBytes = await invoke('read_bytes', { rid: 7 });
+        assert.equal(rawBytes instanceof ArrayBuffer, true);
+        const parsedBytes = readByteResponse(rawBytes);
+        assert.equal(parsedBytes instanceof Uint8Array, true);
+        assert.deepEqual(Array.from(parsedBytes), [65, 66, 67, 10]);
+
+        await listen('tauritavern-backend-error', () => {});
+        assert.equal(topInvokeCalls, 2);
+
+        for (const fn of pagehideListeners) fn();
+        assert.equal(unlistenCalled, 1);
+    });
+});
+

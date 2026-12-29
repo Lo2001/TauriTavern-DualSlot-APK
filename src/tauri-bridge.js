@@ -2,15 +2,34 @@
 
 import { isTrustedChildDualSlot } from './tauri/main/kernel/dual-slot/dual-slot-identity.js';
 
+const childSlotUnlisteners = new Set();
+let childCleanupInstalled = false;
+
+function ensureChildSlotUnloadCleanup() {
+    if (childCleanupInstalled || typeof window === 'undefined') {
+        return;
+    }
+    childCleanupInstalled = true;
+    window.addEventListener('pagehide', () => {
+        for (const unlisten of childSlotUnlisteners) {
+            try {
+                unlisten();
+            } catch {
+                // Ignore teardown errors when parent or frame is unloading.
+            }
+        }
+        childSlotUnlisteners.clear();
+    }, { once: true });
+}
+
 function getTauri() {
     if (typeof window === 'undefined') {
         return null;
     }
 
-    if (window.__TAURI__) {
-        return window.__TAURI__;
-    }
-
+    // Trusted child dual-slot frames MUST route through window.top.__TAURI__ FIRST:
+    // on Android WebView, Wry injects a window.__TAURI__ stub into child frames too,
+    // but native evaluateJavascript IPC callbacks only execute in window.top.
     if (isTrustedChildDualSlot()) {
         try {
             return window.top?.__TAURI__ || null;
@@ -19,7 +38,86 @@ function getTauri() {
         }
     }
 
-    return null;
+    return window.__TAURI__ || null;
+}
+
+function adoptFromTopRealm(value) {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
+    }
+    if (value instanceof ArrayBuffer || value instanceof Uint8Array) {
+        return value;
+    }
+    if (typeof structuredClone === 'function') {
+        try {
+            return structuredClone(value);
+        } catch {
+            // Fall through for objects carrying non-cloneable members.
+        }
+    }
+    if (Object.prototype.toString.call(value) === '[object ArrayBuffer]') {
+        const src = new Uint8Array(value);
+        const copy = new Uint8Array(src.byteLength);
+        copy.set(src);
+        return copy.buffer;
+    }
+    if (ArrayBuffer.isView(value)) {
+        const src = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        const copy = new Uint8Array(src.byteLength);
+        copy.set(src);
+        return copy;
+    }
+    return value;
+}
+
+function adoptErrorFromTopRealm(error) {
+    if (error === null || error === undefined || typeof error !== 'object' || error instanceof Error) {
+        return error;
+    }
+    const message = typeof error.message === 'string' ? error.message : String(error);
+    const localError = new Error(message);
+    for (const key of ['name', 'code', 'details', 'cause']) {
+        if (key in error) {
+            try {
+                localError[key] = adoptFromTopRealm(error[key]);
+            } catch {
+                // Ignore non-transferable error fields.
+            }
+        }
+    }
+    return localError;
+}
+
+function adaptArgForTopRealm(arg) {
+    if (!arg || typeof arg !== 'object') {
+        return arg;
+    }
+    try {
+        const TopUint8Array = window.top?.Uint8Array;
+        if (typeof TopUint8Array === 'function') {
+            if (arg instanceof ArrayBuffer) {
+                const src = new Uint8Array(arg);
+                const out = new TopUint8Array(src.byteLength);
+                out.set(src);
+                return out;
+            }
+            if (ArrayBuffer.isView(arg) && !(arg instanceof TopUint8Array)) {
+                const src = new Uint8Array(arg.buffer, arg.byteOffset, arg.byteLength);
+                const out = new TopUint8Array(src.byteLength);
+                out.set(src);
+                return out;
+            }
+        }
+    } catch {
+        // Ignore cross-frame constructor lookup failures.
+    }
+    if (typeof Headers === 'function' && arg instanceof Headers) {
+        return Object.fromEntries(arg.entries());
+    }
+    if (isPlainObject(arg) && typeof Headers === 'function' && arg.headers instanceof Headers) {
+        return { ...arg, headers: Object.fromEntries(arg.headers.entries()) };
+    }
+    return arg;
 }
 
 function isPlainObject(value) {
@@ -56,11 +154,23 @@ export const invoke = (...args) => {
         throw new Error('Tauri invoke is unavailable');
     }
 
-    if (args.length === 2 && isPlainObject(args[1])) {
-        return fn(args[0], withTauriArgumentAliases(args[1]));
+    const childSlot = isTrustedChildDualSlot();
+    let callArgs = args;
+    if (args.length >= 2 && isPlainObject(args[1])) {
+        callArgs = [args[0], withTauriArgumentAliases(args[1]), ...args.slice(2)];
     }
 
-    return fn(...args);
+    if (!childSlot) {
+        return fn(...callArgs);
+    }
+
+    const adaptedArgs = callArgs.map((arg, index) => (index === 0 ? arg : adaptArgForTopRealm(arg)));
+    return Promise.resolve(fn(...adaptedArgs)).then(
+        result => adoptFromTopRealm(result),
+        (error) => {
+            throw adoptErrorFromTopRealm(error);
+        },
+    );
 };
 
 function getHostSafeInvoke() {
@@ -86,13 +196,35 @@ export const listen = (...args) => {
     if (typeof fn !== 'function') {
         throw new Error('Tauri listen is unavailable');
     }
-    return fn(...args);
+    if (!isTrustedChildDualSlot()) {
+        return fn(...args);
+    }
+
+    ensureChildSlotUnloadCleanup();
+    const [eventName, handler, options] = args;
+    const wrappedHandler = typeof handler === 'function'
+        ? (event) => handler(adoptFromTopRealm(event))
+        : handler;
+    return Promise.resolve(fn(eventName, wrappedHandler, options)).then((unlisten) => {
+        if (typeof unlisten !== 'function') {
+            return unlisten;
+        }
+        childSlotUnlisteners.add(unlisten);
+        return () => {
+            childSlotUnlisteners.delete(unlisten);
+            return unlisten();
+        };
+    });
 };
 
 export function createChannel(onmessage) {
     const Channel = getTauri()?.core?.Channel;
     if (typeof Channel !== 'function') {
         throw new Error('Tauri Channel is unavailable');
+    }
+
+    if (isTrustedChildDualSlot() && typeof onmessage === 'function') {
+        return new Channel(message => onmessage(adoptFromTopRealm(message)));
     }
 
     return new Channel(onmessage);
