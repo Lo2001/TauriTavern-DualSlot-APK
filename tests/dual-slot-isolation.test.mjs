@@ -1,0 +1,269 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    getCurrentDualSlotId,
+    isSecondaryDualSlot,
+    isTrustedChildDualSlot,
+    isTrustedDualSlotFrame,
+    publishDualSlotTelemetry,
+    registerTrustedDualSlotFrame,
+    subscribeDualSlotTelemetry,
+    unregisterTrustedDualSlotFrame,
+} from '../src/tauri/main/kernel/dual-slot/dual-slot-identity.js';
+import {
+    applySecondarySlotCharacterListOverlay,
+    applySecondarySlotCharacterOverlay,
+    applySecondarySlotSettingsGet,
+    extractPureCharacterChatPointerUpdate,
+    saveSecondarySlotCharacterChatPointer,
+    saveSecondarySlotSettings,
+    syncSecondarySlotModelFromPrimary,
+} from '../src/tauri/main/services/dual-slot/slot-settings-overlay-service.js';
+
+function createMemoryStorage() {
+    const store = new Map();
+    return {
+        getItem(key) {
+            return store.has(key) ? store.get(key) : null;
+        },
+        setItem(key, value) {
+            store.set(key, String(value));
+        },
+        removeItem(key) {
+            store.delete(key);
+        },
+        clear() {
+            store.clear();
+        },
+    };
+}
+
+function withMockBrowserGlobals({ isChildFrame = false, frameElement = null, topWindow = null, storage }, fn) {
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+
+    const top = topWindow ?? {};
+    if (!topWindow) {
+        top.top = top;
+    }
+    const currentWindow = isChildFrame
+        ? { top, parent: top, frameElement }
+        : top;
+
+    Object.defineProperty(globalThis, 'window', {
+        value: currentWindow,
+        configurable: true,
+        writable: true,
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+        value: storage,
+        configurable: true,
+        writable: true,
+    });
+
+    const restore = () => {
+        if (!prevWindowDesc) {
+            delete globalThis.window;
+        } else {
+            Object.defineProperty(globalThis, 'window', prevWindowDesc);
+        }
+        if (!prevStorageDesc) {
+            delete globalThis.localStorage;
+        } else {
+            Object.defineProperty(globalThis, 'localStorage', prevStorageDesc);
+        }
+    };
+
+    try {
+        const result = fn({ top, currentWindow });
+        if (result && typeof result.then === 'function') {
+            return result.finally(restore);
+        }
+        restore();
+        return result;
+    } catch (error) {
+        restore();
+        throw error;
+    }
+}
+
+test('dual-slot identity grants child slot access only to WeakMap-registered frames and blocks forged iframes', () => {
+    const storage = createMemoryStorage();
+    const topWindow = {};
+    topWindow.top = topWindow;
+
+    const trustedIframe = { id: 'tt-dual-slot-frame-2', dataset: { ttDualSlot: '2' } };
+    const forgedCardIframe = { id: 'malicious-card-frame', dataset: { ttDualSlot: '2' } };
+
+    // 1. Register trusted iframe from primary window (Slot 1)
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        assert.equal(getCurrentDualSlotId(), 1);
+        assert.equal(isSecondaryDualSlot(), false);
+        registerTrustedDualSlotFrame(trustedIframe, 2);
+        assert.equal(isTrustedDualSlotFrame(trustedIframe), true);
+        assert.equal(isTrustedDualSlotFrame(forgedCardIframe), false);
+    });
+
+    // 2. Inside registered child iframe -> recognized as Slot 2
+    withMockBrowserGlobals({ isChildFrame: true, frameElement: trustedIframe, topWindow, storage }, () => {
+        assert.equal(getCurrentDualSlotId(), 2);
+        assert.equal(isTrustedChildDualSlot(), true);
+        assert.equal(isSecondaryDualSlot(), true);
+    });
+
+    // 3. Inside forged third-party card iframe with identical dataset -> rejected (Slot 0)
+    withMockBrowserGlobals({ isChildFrame: true, frameElement: forgedCardIframe, topWindow, storage }, () => {
+        assert.equal(getCurrentDualSlotId(), 0);
+        assert.equal(isTrustedChildDualSlot(), false);
+        assert.equal(isSecondaryDualSlot(), false);
+    });
+
+    // 4. Unregistering revokes child slot identity immediately
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        unregisterTrustedDualSlotFrame(trustedIframe);
+        assert.equal(isTrustedDualSlotFrame(trustedIframe), false);
+    });
+    withMockBrowserGlobals({ isChildFrame: true, frameElement: trustedIframe, topWindow, storage }, () => {
+        assert.equal(getCurrentDualSlotId(), 0);
+        assert.equal(isTrustedChildDualSlot(), false);
+    });
+});
+
+test('dual-slot telemetry publishes live thread snapshots across frames cleanly', () => {
+    const storage = createMemoryStorage();
+    const topWindow = {};
+    topWindow.top = topWindow;
+    const received = [];
+
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        const unsubscribe = subscribeDualSlotTelemetry((snap) => {
+            received.push(snap);
+        });
+        publishDualSlotTelemetry({
+            slotId: 2,
+            characterName: '爱丽丝',
+            avatarSrc: '/thumbnail?type=avatar&file=alice.png',
+            modelLabel: 'claude-3-7-sonnet',
+            chatId: '2026-12-29',
+            isGenerating: true,
+            ready: true,
+        });
+        unsubscribe();
+        publishDualSlotTelemetry({
+            slotId: 2,
+            characterName: '不应收到',
+            avatarSrc: '',
+            modelLabel: '',
+            chatId: '',
+            isGenerating: false,
+            ready: true,
+        });
+    });
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0].slotId, 2);
+    assert.equal(received[0].characterName, '爱丽丝');
+    assert.equal(received[0].isGenerating, true);
+});
+
+test('secondary slot isolates active character, model, preset, and chat branch pointers without 409 conflicts', async () => {
+    const storage = createMemoryStorage();
+    const topWindow = {};
+    topWindow.top = topWindow;
+    const trustedIframe = { id: 'tt-dual-slot-frame-2' };
+
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        registerTrustedDualSlotFrame(trustedIframe, 2);
+    });
+
+    const primaryDiskEnvelope = {
+        tauritavern_settings_revision: 'disk-rev-10',
+        openai_setting_names: ['Default', 'StoryWriter'],
+        settings: JSON.stringify({
+            username: 'Player',
+            active_character: 'CardA.png',
+            active_group: null,
+            main_api: 'openai',
+            amount_gen: 512,
+            max_context: 32768,
+            oai_settings: {
+                chat_completion_source: 'openai',
+                openai_model: 'gpt-4.1',
+                preset_settings_openai: 'Default',
+            },
+        }),
+    };
+
+    await withMockBrowserGlobals({ isChildFrame: true, frameElement: trustedIframe, topWindow, storage }, async () => {
+        // 1. First load in Slot 2 inherits API/model config from Slot 1, but clears active_character
+        const firstLoadJson = await applySecondarySlotSettingsGet(JSON.stringify(primaryDiskEnvelope));
+        const firstEnvelope = JSON.parse(firstLoadJson);
+        const firstSettings = JSON.parse(firstEnvelope.settings);
+
+        assert.equal(firstSettings.active_character, null);
+        assert.equal(firstSettings.main_api, 'openai');
+        assert.equal(firstSettings.oai_settings.openai_model, 'gpt-4.1');
+        assert.equal(firstEnvelope.tauritavern_settings_revision, 'dual-slot-2-rev-1');
+
+        // 2. Slot 2 selects CardB.png and switches to a separate Claude model & StoryWriter preset
+        const saveOutcome = saveSecondarySlotSettings(JSON.stringify({
+            ...firstSettings,
+            active_character: 'CardB.png',
+            oai_settings: {
+                chat_completion_source: 'claude',
+                claude_model: 'claude-sonnet-4-5',
+                preset_settings_openai: 'StoryWriter',
+            },
+        }));
+        assert.equal(saveOutcome.result, 'ok');
+        assert.equal(saveOutcome.tauritavern_settings_revision, 'dual-slot-2-rev-2');
+
+        // 3. Subsequent load in Slot 2 preserves CardB + Claude even though disk still has CardA + GPT-4.1
+        const secondLoadJson = await applySecondarySlotSettingsGet(JSON.stringify(primaryDiskEnvelope));
+        const secondSettings = JSON.parse(JSON.parse(secondLoadJson).settings);
+        assert.equal(secondSettings.active_character, 'CardB.png');
+        assert.equal(secondSettings.oai_settings.chat_completion_source, 'claude');
+        assert.equal(secondSettings.oai_settings.claude_model, 'claude-sonnet-4-5');
+
+        // 4. Syncing model from primary updates model/API in Slot 2 while preserving CardB.png!
+        syncSecondarySlotModelFromPrimary(2, {
+            main_api: 'openai',
+            oai_settings: {
+                chat_completion_source: 'deepseek',
+                deepseek_model: 'deepseek-reasoner',
+            },
+        });
+        const thirdSettings = JSON.parse(JSON.parse(
+            await applySecondarySlotSettingsGet(JSON.stringify(primaryDiskEnvelope)),
+        ).settings);
+        assert.equal(thirdSettings.active_character, 'CardB.png');
+        assert.equal(thirdSettings.oai_settings.deepseek_model, 'deepseek-reasoner');
+
+        // 5. Same-card parallel chat branch pointer isolation
+        const pointer = extractPureCharacterChatPointerUpdate({
+            avatar_url: 'CardA.png',
+            chat: 'CardA - Branch 2',
+        });
+        assert.deepEqual(pointer, { avatar: 'CardA.png', chat: 'CardA - Branch 2' });
+        assert.equal(
+            extractPureCharacterChatPointerUpdate({ avatar: 'CardA.png', chat: 'x', description: 'edit' }),
+            null,
+        );
+
+        saveSecondarySlotCharacterChatPointer(pointer);
+        const overlaidChar = applySecondarySlotCharacterOverlay({
+            avatar: 'CardA.png',
+            name: 'CardA',
+            chat: 'CardA - Branch 1',
+        });
+        assert.equal(overlaidChar.chat, 'CardA - Branch 2');
+
+        const overlaidList = applySecondarySlotCharacterListOverlay([
+            { avatar: 'CardA.png', chat: 'CardA - Branch 1' },
+            { avatar: 'CardB.png', chat: 'CardB - Main' },
+        ]);
+        assert.equal(overlaidList[0].chat, 'CardA - Branch 2');
+        assert.equal(overlaidList[1].chat, 'CardB - Main');
+    });
+});

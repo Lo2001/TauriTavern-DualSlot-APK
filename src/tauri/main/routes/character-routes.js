@@ -1,5 +1,12 @@
 import { normalizeBinaryPayload, sanitizeAttachmentFileName } from '../binary-utils.js';
 import { CHARACTER_CREATE_WARNINGS } from '../services/characters/character-create-service.js';
+import {
+    applySecondarySlotCharacterListOverlay,
+    applySecondarySlotCharacterOverlay,
+    extractPureCharacterChatPointerUpdate,
+    isSecondaryDualSlotActive,
+    saveSecondarySlotCharacterChatPointer,
+} from '../services/dual-slot/slot-settings-overlay-service.js';
 import { assertCharacterAvatarFileName } from '../services/characters/character-identity.js';
 import { commandErrorStatus, getCommandErrorMessage } from '../../../scripts/util/command-error-utils.js';
 import {
@@ -55,7 +62,9 @@ function createCharacterResponse(outcome, textResponse) {
 export function registerCharacterRoutes(router, context, { jsonResponse, ownedJsonResponse, textResponse }) {
     router.post('/api/characters/all', async () => {
         const characters = await context.getAllCharacters();
-        return jsonResponse(characters);
+        return jsonResponse(isSecondaryDualSlotActive()
+            ? applySecondarySlotCharacterListOverlay(characters)
+            : characters);
     });
 
     router.post('/api/characters/get', async ({ body }) => {
@@ -73,7 +82,9 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
             return jsonResponse({ error: 'Character not found' }, 404);
         }
 
-        return ownedJsonResponse(character);
+        return ownedJsonResponse(isSecondaryDualSlotActive()
+            ? applySecondarySlotCharacterOverlay(character)
+            : character);
     });
 
     router.post('/api/characters/chats', async ({ body }) => {
@@ -273,6 +284,13 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         const update = buildCharacterMergeUpdate(
             avatar === undefined || avatar === null ? body : { ...body, avatar },
         );
+        if (isSecondaryDualSlotActive()) {
+            const chatPointer = extractPureCharacterChatPointerUpdate(update);
+            if (chatPointer) {
+                saveSecondarySlotCharacterChatPointer(chatPointer);
+                return jsonResponse({ ok: true });
+            }
+        }
         const resolved = await resolveRouteCharacterId(context, { avatar, fallbackName: body?.name });
         if (resolved.responseBody) {
             return jsonResponse(resolved.responseBody, 400);

@@ -1,4 +1,9 @@
 import { commitBytes } from '../services/files/byte-commit.js';
+import {
+    applySecondarySlotSettingsGet,
+    isSecondaryDualSlotActive,
+    saveSecondarySlotSettings,
+} from '../services/dual-slot/slot-settings-overlay-service.js';
 import { textFragmentsToByteChunks } from '../kernel/utf8.js';
 
 const PROVIDER_METADATA_SECRET_KEYS = new Set([
@@ -24,10 +29,21 @@ function invalidateSecretBackedProviderMetadata(context, key) {
 export function registerSettingsRoutes(router, context, { jsonResponse }) {
     router.post('/api/settings/get', async () => {
         const bytes = await context.safeInvoke('get_sillytavern_settings');
+        if (isSecondaryDualSlotActive()) {
+            const overlaid = await applySecondarySlotSettingsGet(bytes);
+            return new Response(overlaid, { headers: { 'Content-Type': 'application/json' } });
+        }
         return new Response(bytes, { headers: { 'Content-Type': 'application/json' } });
     });
 
     router.post('/api/settings/save', async ({ body, input, init }) => {
+        if (isSecondaryDualSlotActive()) {
+            const text = typeof body === 'string' ? body : JSON.stringify(body);
+            if (typeof text !== 'string') {
+                return jsonResponse({ error: 'Settings replacement requires JSON' }, 400);
+            }
+            return jsonResponse(saveSecondarySlotSettings(text));
+        }
         const headers = new Headers(init?.headers ?? input?.headers);
         const revision = headers.get('X-TauriTavern-Settings-Revision');
         let expectedRevision = null;

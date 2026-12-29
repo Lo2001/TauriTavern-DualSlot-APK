@@ -1,11 +1,25 @@
 // Core Tauri bridge for frontend modules.
 
+import { isTrustedChildDualSlot } from './tauri/main/kernel/dual-slot/dual-slot-identity.js';
+
 function getTauri() {
     if (typeof window === 'undefined') {
         return null;
     }
 
-    return window.__TAURI__ || null;
+    if (window.__TAURI__) {
+        return window.__TAURI__;
+    }
+
+    if (isTrustedChildDualSlot()) {
+        try {
+            return window.top?.__TAURI__ || null;
+        } catch {
+            return null;
+        }
+    }
+
+    return null;
 }
 
 function isPlainObject(value) {

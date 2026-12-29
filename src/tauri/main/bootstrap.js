@@ -16,6 +16,7 @@ import { installMobileRuntimeCompat } from './compat/mobile/mobile-runtime-compa
 import { installMobileWindowOpenCompat } from './compat/mobile/mobile-window-open-compat.js';
 import { installDialogPolyfillCoverage } from './compat/dialog/dialog-polyfill-coverage.js';
 import { createTraceIdFactory, DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
+import { isSecondaryDualSlot, isTrustedDualSlotFrame } from './kernel/dual-slot/dual-slot-identity.js';
 import { commandErrorResponse } from '../../scripts/util/command-error-utils.js';
 import { isAbortError } from './kernel/abort-error.js';
 import { installMainApiOptionParking } from './adapters/st/main-api-selector-option-parking.js';
@@ -162,7 +163,7 @@ function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeC
     };
 
     const watchIframe = (iframeElement) => {
-        if (!iframeElement || trackedIframes.has(iframeElement)) {
+        if (!iframeElement || trackedIframes.has(iframeElement) || isTrustedDualSlotFrame(iframeElement)) {
             return;
         }
 
@@ -384,12 +385,15 @@ export function bootstrapTauriMain() {
     window.__TAURITAVERN_MAIN_READY__ = readyPromise;
     window.__TAURITAVERN__.ready = readyPromise;
 
+    const secondarySlot = isSecondaryDualSlot();
     runAfterTauriReady(() => setFrontendLogBackendForwardingEnabled(true));
-    runAfterTauriReady(() => {
-        installWindowBackdrop(context);
-        installDrawerBar(context);
-        void installWindowLayout(context).catch(error => console.error('[TauriTavern] Window layout:', error));
-    });
+    if (!secondarySlot) {
+        runAfterTauriReady(() => {
+            installWindowBackdrop(context);
+            installDrawerBar(context);
+            void installWindowLayout(context).catch(error => console.error('[TauriTavern] Window layout:', error));
+        });
+    }
 
     runAfterTauriReady(() => import('../../scripts/tauri/setting/setting-panel.js')
         .then(({ installTauriTavernSettingsPanel }) => installTauriTavernSettingsPanel())
@@ -406,8 +410,15 @@ export function bootstrapTauriMain() {
             .then(({ installGenerationParamsPanel }) => installGenerationParamsPanel())
             .catch((error) => { console.error('TauriTavern: Failed to install generation parameter panel:', error); });
     });
-    runAfterTauriReady(() => import('./services/dynamic-theme/install.js')
-        .then(({ installDynamicTheme }) => installDynamicTheme()));
+    eventSource.once(event_types.APP_READY, () => {
+        void import('../../scripts/tauri/dual-slot/dual-slot-workspace.js')
+            .then(({ installDualSlotWorkspace }) => installDualSlotWorkspace())
+            .catch((error) => { console.error('TauriTavern: Failed to install dual-slot workspace:', error); });
+    });
+    if (!secondarySlot) {
+        runAfterTauriReady(() => import('./services/dynamic-theme/install.js')
+            .then(({ installDynamicTheme }) => installDynamicTheme()));
+    }
     if (!isEmbeddedRuntimeTakeoverDisabled()) {
         runAfterTauriReady(() => import('./services/embedded-runtime/install.js')
             .then(({ installEmbeddedRuntime }) => installEmbeddedRuntime()));

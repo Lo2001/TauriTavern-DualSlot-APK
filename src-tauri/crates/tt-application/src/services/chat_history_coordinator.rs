@@ -19,6 +19,8 @@ use crate::services::chat_file_validation::{
 const DEFAULT_QUIET_PERIOD: Duration = Duration::from_secs(2);
 const DEFAULT_MINIMUM_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_MAX_PENDING: usize = 32;
+const MAX_ACTIVE_GENERATIONS: usize = 8;
+const MAX_GENERATION_HOLD: Duration = Duration::from_secs(30 * 60);
 
 /// Owns automatic chat-history scheduling. Current writes only report successful
 /// commits; this service coalesces them and performs history copies off the write path.
@@ -56,7 +58,7 @@ impl ChatHistoryCoordinator {
     ) -> Result<(), ApplicationError> {
         validate_chat_history_locator(&locator)?;
         let mut state = self.state.lock().await;
-        let replaced_stale_generation = state.begin_generation(locator);
+        let replaced_stale_generation = state.begin_generation(locator, Instant::now());
         drop(state);
         if replaced_stale_generation {
             tracing::warn!("Replacing stale outer chat-history generation state");
@@ -282,7 +284,7 @@ impl ChatHistoryCoordinator {
 
 #[derive(Debug)]
 struct CoordinatorState {
-    active_generation: Option<ActiveGeneration>,
+    active_generations: HashMap<ChatHistoryLocator, ActiveGeneration>,
     pending: HashMap<ChatHistoryLocator, PendingSnapshot>,
     in_flight: Option<SnapshotAttempt>,
     next_commit_seq: u64,
@@ -293,7 +295,7 @@ struct CoordinatorState {
 impl CoordinatorState {
     fn new(now: Instant) -> Self {
         Self {
-            active_generation: None,
+            active_generations: HashMap::new(),
             pending: HashMap::new(),
             in_flight: None,
             next_commit_seq: 0,
@@ -302,16 +304,48 @@ impl CoordinatorState {
         }
     }
 
-    fn begin_generation(&mut self, locator: ChatHistoryLocator) -> bool {
-        let replaced_stale_generation = self.active_generation.take().is_some();
-        let suspended = self.pending.remove(&locator);
-        self.active_generation = Some(ActiveGeneration {
-            locator,
-            suspended,
-            latest_commit_seq: self.next_commit_seq,
-            saw_commit: false,
-            saw_checkpoint: false,
+    fn prune_expired_generations(&mut self, now: Instant) -> bool {
+        let before = self.active_generations.len();
+        self.active_generations.retain(|_, active| {
+            now.saturating_duration_since(active.started_at) < MAX_GENERATION_HOLD
         });
+        self.active_generations.len() < before
+    }
+
+    fn begin_generation(&mut self, locator: ChatHistoryLocator, now: Instant) -> bool {
+        let mut replaced_stale_generation = self.prune_expired_generations(now);
+        if let Some(existing) = self.active_generations.get_mut(&locator) {
+            existing.active_count += 1;
+            existing.started_at = now;
+            return replaced_stale_generation;
+        }
+
+        if self.active_generations.len() >= MAX_ACTIVE_GENERATIONS
+            && let Some(oldest_locator) = self
+                .active_generations
+                .iter()
+                .min_by_key(|(_, active)| active.started_order)
+                .map(|(key, _)| key.clone())
+        {
+            self.active_generations.remove(&oldest_locator);
+            replaced_stale_generation = true;
+        }
+
+        let suspended = self.pending.remove(&locator);
+        let started_order = self.next_order;
+        self.next_order += 1;
+        self.active_generations.insert(
+            locator,
+            ActiveGeneration {
+                active_count: 1,
+                started_at: now,
+                started_order,
+                suspended,
+                latest_commit_seq: self.next_commit_seq,
+                saw_commit: false,
+                saw_checkpoint: false,
+            },
+        );
         replaced_stale_generation
     }
 
@@ -322,24 +356,28 @@ impl CoordinatorState {
         quiet_period: Duration,
         max_pending: usize,
     ) -> Result<NoteOutcome, ApplicationError> {
-        let Some(active) = self.active_generation.as_ref() else {
+        if self.active_generations.is_empty() {
             return Err(ApplicationError::Conflict(
                 "No outer generation is active".to_string(),
             ));
-        };
-        if &active.locator != locator {
+        }
+
+        if let Some(active) = self.active_generations.get_mut(locator)
+            && active.active_count > 1
+        {
+            active.active_count -= 1;
+            return Ok(NoteOutcome::NoWake);
+        }
+
+        let Some(active) = self.active_generations.remove(locator) else {
             return Err(ApplicationError::Conflict(
                 "Generation finish locator does not match its start locator".to_string(),
             ));
-        }
+        };
 
-        let active = self
-            .active_generation
-            .take()
-            .expect("active generation was checked above");
         let outcome = if active.saw_checkpoint {
             self.schedule(
-                active.locator,
+                locator.clone(),
                 active.latest_commit_seq,
                 now + quiet_period,
                 max_pending,
@@ -350,7 +388,7 @@ impl CoordinatorState {
             if self.pending.len() >= max_pending {
                 NoteOutcome::PendingCapacityReached
             } else {
-                self.pending.insert(active.locator, suspended);
+                self.pending.insert(locator.clone(), suspended);
                 NoteOutcome::WakeWorker
             }
         } else {
@@ -370,9 +408,7 @@ impl CoordinatorState {
         self.next_commit_seq += 1;
         let commit_seq = self.next_commit_seq;
 
-        if let Some(active) = self.active_generation.as_mut()
-            && active.locator == locator
-        {
+        if let Some(active) = self.active_generations.get_mut(&locator) {
             active.latest_commit_seq = commit_seq;
             active.saw_commit = true;
             active.saw_checkpoint |= reason == CurrentCommitReason::GenerationCheckpoint;
@@ -425,8 +461,9 @@ impl CoordinatorState {
         NoteOutcome::WakeWorker
     }
 
-    fn worker_decision(&self, now: Instant) -> WorkerDecision {
-        if self.active_generation.is_some() || self.pending.is_empty() {
+    fn worker_decision(&mut self, now: Instant) -> WorkerDecision {
+        self.prune_expired_generations(now);
+        if !self.active_generations.is_empty() || self.pending.is_empty() {
             return WorkerDecision::Stopped;
         }
 
@@ -444,7 +481,8 @@ impl CoordinatorState {
     }
 
     fn take_ready(&mut self, now: Instant) -> Option<SnapshotAttempt> {
-        if self.active_generation.is_some() || self.in_flight.is_some() {
+        self.prune_expired_generations(now);
+        if !self.active_generations.is_empty() || self.in_flight.is_some() {
             return None;
         }
 
@@ -522,8 +560,7 @@ impl CoordinatorState {
         {
             self.pending.remove(locator);
         }
-        if let Some(active) = self.active_generation.as_mut()
-            && &active.locator == locator
+        if let Some(active) = self.active_generations.get_mut(locator)
             && active
                 .suspended
                 .as_ref()
@@ -536,9 +573,7 @@ impl CoordinatorState {
 
     fn invalidate(&mut self, locator: &ChatHistoryLocator) {
         self.pending.remove(locator);
-        if let Some(active) = self.active_generation.as_mut()
-            && &active.locator == locator
-        {
+        if let Some(active) = self.active_generations.get_mut(locator) {
             active.suspended = None;
             active.saw_checkpoint = false;
         }
@@ -554,23 +589,23 @@ impl CoordinatorState {
                 } if pending_character_id == character_id
             )
         });
-        if let Some(active) = self.active_generation.as_mut()
-            && matches!(
-                &active.locator,
+        for (locator, active) in &mut self.active_generations {
+            if matches!(
+                locator,
                 ChatHistoryLocator::Character {
                     character_id: active_character_id,
                     ..
                 } if active_character_id == character_id
-            )
-        {
-            active.suspended = None;
-            active.saw_checkpoint = false;
+            ) {
+                active.suspended = None;
+                active.saw_checkpoint = false;
+            }
         }
     }
 
     fn invalidate_all_pending(&mut self) {
         self.pending.clear();
-        if let Some(active) = self.active_generation.as_mut() {
+        for active in self.active_generations.values_mut() {
             active.suspended = None;
             active.saw_checkpoint = false;
         }
@@ -579,7 +614,9 @@ impl CoordinatorState {
 
 #[derive(Debug)]
 struct ActiveGeneration {
-    locator: ChatHistoryLocator,
+    active_count: usize,
+    started_at: Instant,
+    started_order: u64,
     suspended: Option<PendingSnapshot>,
     latest_commit_seq: u64,
     saw_commit: bool,
@@ -630,7 +667,7 @@ mod tests {
         let locator = character("chat");
         let mut state = CoordinatorState::new(now);
 
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::ProviderBarrier,
@@ -651,7 +688,7 @@ mod tests {
         let locator = character("chat");
         let mut state = CoordinatorState::new(now);
 
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::GenerationCheckpoint,
@@ -693,7 +730,7 @@ mod tests {
             32,
         );
 
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state
             .finish_generation(&locator, now, Duration::from_secs(2), 32)
             .unwrap();
@@ -721,7 +758,7 @@ mod tests {
             32,
         );
 
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::ProviderBarrier,
@@ -747,7 +784,7 @@ mod tests {
             Duration::ZERO,
             32,
         );
-        state.begin_generation(character("active"));
+        state.begin_generation(character("active"), now);
 
         assert_eq!(state.worker_decision(now), WorkerDecision::Stopped);
         assert!(state.take_ready(now).is_none());
@@ -759,7 +796,7 @@ mod tests {
         let active = character("active");
         let waiting = character("waiting");
         let mut state = CoordinatorState::new(now);
-        state.begin_generation(active.clone());
+        state.begin_generation(active.clone(), now);
 
         state.note_commit(
             waiting.clone(),
@@ -777,26 +814,64 @@ mod tests {
     }
 
     #[test]
-    fn new_generation_replaces_stale_generation_state() {
+    fn concurrent_generations_finish_independently_and_schedule_both() {
         let now = Instant::now();
-        let stale = character("stale");
-        let current = character("current");
+        let first = character("first");
+        let second = character("second");
         let mut state = CoordinatorState::new(now);
-        assert!(!state.begin_generation(stale));
 
-        assert!(state.begin_generation(current.clone()));
+        assert!(!state.begin_generation(first.clone(), now));
+        assert!(!state.begin_generation(second.clone(), now));
+
         state.note_commit(
-            current.clone(),
+            first.clone(),
             CurrentCommitReason::GenerationCheckpoint,
             now,
             Duration::ZERO,
             32,
         );
+        state.note_commit(
+            second.clone(),
+            CurrentCommitReason::GenerationCheckpoint,
+            now,
+            Duration::ZERO,
+            32,
+        );
+
         state
-            .finish_generation(&current, now, Duration::ZERO, 32)
+            .finish_generation(&first, now, Duration::ZERO, 32)
+            .unwrap();
+        assert_eq!(state.worker_decision(now), WorkerDecision::Stopped);
+
+        state
+            .finish_generation(&second, now, Duration::ZERO, 32)
+            .unwrap();
+        assert_eq!(state.worker_decision(now), WorkerDecision::Ready);
+        assert_eq!(state.take_ready(now).unwrap().locator, first);
+    }
+
+    #[test]
+    fn expired_stale_generation_is_pruned_when_new_generation_starts() {
+        let now = Instant::now();
+        let stale = character("stale");
+        let current = character("current");
+        let mut state = CoordinatorState::new(now);
+        assert!(!state.begin_generation(stale, now));
+
+        let later = now + MAX_GENERATION_HOLD;
+        assert!(state.begin_generation(current.clone(), later));
+        state.note_commit(
+            current.clone(),
+            CurrentCommitReason::GenerationCheckpoint,
+            later,
+            Duration::ZERO,
+            32,
+        );
+        state
+            .finish_generation(&current, later, Duration::ZERO, 32)
             .unwrap();
 
-        assert_eq!(state.take_ready(now).unwrap().locator, current);
+        assert_eq!(state.take_ready(later).unwrap().locator, current);
     }
 
     #[test]
@@ -971,7 +1046,7 @@ mod tests {
         let now = Instant::now();
         let locator = character("active");
         let mut state = CoordinatorState::new(now);
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::GenerationCheckpoint,
@@ -993,7 +1068,7 @@ mod tests {
         let now = Instant::now();
         let locator = character("active");
         let mut state = CoordinatorState::new(now);
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::GenerationCheckpoint,
@@ -1029,7 +1104,7 @@ mod tests {
             Duration::ZERO,
             1,
         );
-        state.begin_generation(locator.clone());
+        state.begin_generation(locator.clone(), now);
         state.note_commit(
             locator.clone(),
             CurrentCommitReason::GenerationCheckpoint,

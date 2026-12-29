@@ -1,11 +1,20 @@
 // @ts-check
 
+import { isTrustedChildDualSlot } from '../../tauri/main/kernel/dual-slot/dual-slot-identity.js';
+
 /** @typedef {'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'ohos'} HostPlatform */
 /** @typedef {{ platform: HostPlatform, kind: 'desktop' | 'mobile' }} HostIdentity */
 
 /** @returns {Readonly<HostIdentity>} */
 function identity() {
-    const value = globalThis.__TAURITAVERN_HOST__;
+    let value = globalThis.__TAURITAVERN_HOST__;
+    if (!value && isTrustedChildDualSlot()) {
+        try {
+            value = globalThis.window?.top?.__TAURITAVERN_HOST__;
+        } catch {
+            value = undefined;
+        }
+    }
     if (!value) {
         throw new Error('TauriTavern host identity is missing');
     }

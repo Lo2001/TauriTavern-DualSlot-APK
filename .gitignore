@@ -33,6 +33,11 @@ FasTools.exe
 
 # Build artifacts
 release
+output/
+*.apk
+*.jks
+*.keystore
+*.env*
 .flatpak-build/
 .flatpak-builder/
 packaging/flatpak/build-identity.env
