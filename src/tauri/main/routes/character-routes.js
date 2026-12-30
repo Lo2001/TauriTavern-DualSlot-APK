@@ -1,4 +1,5 @@
 import { normalizeBinaryPayload, sanitizeAttachmentFileName } from '../binary-utils.js';
+import { notifyDualSlotCharactersChanged } from '../kernel/dual-slot/dual-slot-identity.js';
 import { CHARACTER_CREATE_WARNINGS } from '../services/characters/character-create-service.js';
 import {
     applySecondarySlotCharacterListOverlay,
@@ -134,11 +135,13 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         if (body instanceof FormData) {
             const outcome = await context.createCharacterFromForm(body, url);
             context.invalidateCharacterCache();
+            notifyDualSlotCharactersChanged();
             return createCharacterResponse(outcome, textResponse);
         }
 
         const outcome = await context.createCharacterFromPayload(body);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         return createCharacterResponse(outcome, textResponse);
     });
 
@@ -149,6 +152,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
 
         await context.editCharacterFromForm(body, url);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         return textResponse('ok');
     });
 
@@ -159,6 +163,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
 
         await context.editCharacterAvatarFromForm(body, url);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         return textResponse('OK');
     });
 
@@ -182,6 +187,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         });
 
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         return jsonResponse({ ok: true });
     });
 
@@ -207,6 +213,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
 
         const normalized = context.normalizeCharacter(renamed);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         return jsonResponse(normalized);
     });
 
@@ -236,6 +243,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         });
         const normalized = context.normalizeCharacter(created);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
 
         return jsonResponse({ path: normalized.avatar });
     });
@@ -268,6 +276,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
                 },
             });
             context.invalidateCharacterCache();
+            notifyDualSlotCharactersChanged();
             return jsonResponse(result);
         }
 
@@ -308,6 +317,7 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
             },
         });
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
 
         return jsonResponse({ ok: true });
     });

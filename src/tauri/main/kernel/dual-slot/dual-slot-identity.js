@@ -19,6 +19,8 @@
  *   unregisterFrame: (frame: Element) => void;
  *   publishTelemetry: (snapshot: DualSlotTelemetrySnapshot) => void;
  *   subscribeTelemetry: (listener: (snapshot: DualSlotTelemetrySnapshot) => void) => () => void;
+ *   notifyCharactersChanged: (sourceSlotId: number) => void;
+ *   subscribeCharactersChanged: (listener: (sourceSlotId: number) => void) => () => void;
  * }} DualSlotTopRegistry
  */
 
@@ -32,6 +34,8 @@ function createTopRegistry() {
     const trustedFrames = new WeakMap();
     /** @type {Set<(snapshot: DualSlotTelemetrySnapshot) => void>} */
     const telemetryListeners = new Set();
+    /** @type {Set<(sourceSlotId: number) => void>} */
+    const characterChangeListeners = new Set();
     /** @type {Map<number, DualSlotTelemetrySnapshot>} */
     const latestSnapshots = new Map();
 
@@ -75,6 +79,24 @@ function createTopRegistry() {
             }
             return () => {
                 telemetryListeners.delete(listener);
+            };
+        },
+        notifyCharactersChanged(sourceSlotId) {
+            const normalizedSlotId = typeof sourceSlotId === 'number' && Number.isFinite(sourceSlotId)
+                ? Math.trunc(sourceSlotId)
+                : 0;
+            for (const listener of characterChangeListeners) {
+                try {
+                    listener(normalizedSlotId);
+                } catch (error) {
+                    console.warn('[TauriTavern] Dual-slot character sync listener failed:', error);
+                }
+            }
+        },
+        subscribeCharactersChanged(listener) {
+            characterChangeListeners.add(listener);
+            return () => {
+                characterChangeListeners.delete(listener);
             };
         },
     });
@@ -188,4 +210,24 @@ export function subscribeDualSlotTelemetry(listener) {
         return () => {};
     }
     return registry.subscribeTelemetry(listener);
+}
+
+/**
+ * Broadcasts across all active dual-slot sandboxes that the shared character catalog changed.
+ * @param {number} [sourceSlotId]
+ */
+export function notifyDualSlotCharactersChanged(sourceSlotId = getCurrentDualSlotId()) {
+    getTopRegistry()?.notifyCharactersChanged(sourceSlotId);
+}
+
+/**
+ * @param {(sourceSlotId: number) => void} listener
+ * @returns {() => void}
+ */
+export function subscribeDualSlotCharactersChanged(listener) {
+    const registry = getTopRegistry();
+    if (!registry) {
+        return () => {};
+    }
+    return registry.subscribeCharactersChanged(listener);
 }

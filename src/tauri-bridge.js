@@ -2,6 +2,24 @@
 
 import { isTrustedChildDualSlot } from './tauri/main/kernel/dual-slot/dual-slot-identity.js';
 
+// Normalize the child slot URL immediately before jQuery UI tabs() initializes:
+// <base href="/"> resolves "#hash" anchors to "/", so leaving "?tt_slot=2" on
+// location.href causes jQuery UI tabs() to treat local "#bg_menu_content" tabs as
+// remote AJAX URLs and inject a duplicate copy of index.html into #bg_tabs!
+if (typeof window !== 'undefined' && isTrustedChildDualSlot() && window.location.search.includes('tt_slot=')) {
+    try {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('tt_slot');
+        window.history.replaceState(
+            window.history.state,
+            '',
+            `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`,
+        );
+    } catch {
+        // Ignore history normalization errors in non-standard test environments.
+    }
+}
+
 const childSlotUnlisteners = new Set();
 let childCleanupInstalled = false;
 
@@ -74,18 +92,23 @@ function adoptErrorFromTopRealm(error) {
     if (error === null || error === undefined || typeof error !== 'object' || error instanceof Error) {
         return error;
     }
-    const message = typeof error.message === 'string' ? error.message : String(error);
-    const localError = new Error(message);
-    for (const key of ['name', 'code', 'details', 'cause']) {
-        if (key in error) {
-            try {
-                localError[key] = adoptFromTopRealm(error[key]);
-            } catch {
-                // Ignore non-transferable error fields.
+    const tag = Object.prototype.toString.call(error);
+    if (tag === '[object Error]' || tag === '[object DOMException]') {
+        const message = typeof error.message === 'string' ? error.message : String(error);
+        const localError = new Error(message);
+        for (const key of ['name', 'code', 'details', 'cause']) {
+            if (key in error) {
+                try {
+                    localError[key] = adoptFromTopRealm(error[key]);
+                } catch {
+                    // Ignore non-transferable error fields.
+                }
             }
         }
+        return localError;
     }
-    return localError;
+    // Preserve structured Rust CommandError variant objects (e.g. { NotFound: "..." }).
+    return adoptFromTopRealm(error);
 }
 
 function adaptArgForTopRealm(arg) {
@@ -93,20 +116,45 @@ function adaptArgForTopRealm(arg) {
         return arg;
     }
     try {
-        const TopUint8Array = window.top?.Uint8Array;
+        const topWin = window.top;
+        const TopChannel = topWin?.__TAURI__?.core?.Channel;
+        if ('__TAURI_CHANNEL_MARKER__' in arg || (typeof TopChannel === 'function' && arg instanceof TopChannel)) {
+            return arg;
+        }
+        const TopUint8Array = topWin?.Uint8Array;
         if (typeof TopUint8Array === 'function') {
-            if (arg instanceof ArrayBuffer) {
+            if (arg instanceof ArrayBuffer || Object.prototype.toString.call(arg) === '[object ArrayBuffer]') {
                 const src = new Uint8Array(arg);
                 const out = new TopUint8Array(src.byteLength);
                 out.set(src);
                 return out;
             }
-            if (ArrayBuffer.isView(arg) && !(arg instanceof TopUint8Array)) {
+            if (ArrayBuffer.isView(arg)) {
+                if (arg instanceof TopUint8Array) {
+                    return arg;
+                }
                 const src = new Uint8Array(arg.buffer, arg.byteOffset, arg.byteLength);
                 const out = new TopUint8Array(src.byteLength);
                 out.set(src);
                 return out;
             }
+        }
+        if (typeof Headers === 'function' && arg instanceof Headers) {
+            return adaptArgForTopRealm(Object.fromEntries(arg.entries()));
+        }
+        if (Array.isArray(arg) && typeof topWin?.Array === 'function') {
+            const out = new topWin.Array(arg.length);
+            for (let i = 0; i < arg.length; i += 1) {
+                out[i] = adaptArgForTopRealm(arg[i]);
+            }
+            return out;
+        }
+        if (isPlainObject(arg) && typeof topWin?.Object === 'function') {
+            const out = new topWin.Object();
+            for (const [key, value] of Object.entries(arg)) {
+                out[key] = adaptArgForTopRealm(value);
+            }
+            return out;
         }
     } catch {
         // Ignore cross-frame constructor lookup failures.

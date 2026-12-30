@@ -3,14 +3,17 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
 import { invoke, listen } from '../src/tauri-bridge.js';
+import { commandErrorStatus, extractErrorText } from '../src/scripts/util/command-error-utils.js';
 import { readByteResponse } from '../src/tauri/main/kernel/byte-protocol.js';
 import {
     getCurrentDualSlotId,
     isSecondaryDualSlot,
     isTrustedChildDualSlot,
     isTrustedDualSlotFrame,
+    notifyDualSlotCharactersChanged,
     publishDualSlotTelemetry,
     registerTrustedDualSlotFrame,
+    subscribeDualSlotCharactersChanged,
     subscribeDualSlotTelemetry,
     unregisterTrustedDualSlotFrame,
 } from '../src/tauri/main/kernel/dual-slot/dual-slot-identity.js';
@@ -19,6 +22,7 @@ import {
     applySecondarySlotCharacterOverlay,
     applySecondarySlotSettingsGet,
     extractPureCharacterChatPointerUpdate,
+    hasSecondarySlotDivergedModel,
     saveSecondarySlotCharacterChatPointer,
     saveSecondarySlotSettings,
     syncSecondarySlotModelFromPrimary,
@@ -339,5 +343,111 @@ test('tauri-bridge prefers window.top.__TAURI__ over hanging child stub and adop
         for (const fn of pagehideListeners) fn();
         assert.equal(unlistenCalled, 1);
     });
+});
+
+test('tauri-bridge preserves structured Rust CommandError variants across realms and tracks model divergence + character sync', async () => {
+    const storage = createMemoryStorage();
+    const topRealm = vm.createContext({});
+    const topNotFoundError = vm.runInContext('({ NotFound: "Character CardX not found" })', topRealm);
+    const topJsError = vm.runInContext('Object.assign(new Error("Transport failed"), { code: "E_IPC" })', topRealm);
+
+    let capturedUploadPayload = null;
+    let capturedUploadOptions = null;
+    const topWindow = {
+        Object: vm.runInContext('Object', topRealm),
+        Array: vm.runInContext('Array', topRealm),
+        Uint8Array: vm.runInContext('Uint8Array', topRealm),
+        __TAURI__: {
+            core: {
+                invoke: async (cmd, args, options) => {
+                    if (cmd === 'replace_character') {
+                        throw topNotFoundError;
+                    }
+                    if (cmd === 'broken_transport') {
+                        throw topJsError;
+                    }
+                    if (cmd === 'stage_file_chunk') {
+                        capturedUploadPayload = args;
+                        capturedUploadOptions = options;
+                        return 4;
+                    }
+                    throw new Error(`Unexpected command: ${cmd}`);
+                },
+            },
+        },
+    };
+    topWindow.top = topWindow;
+
+    const trustedIframe = { id: 'tt-dual-slot-frame-2' };
+    const charSyncEvents = [];
+    withMockBrowserGlobals({ isChildFrame: false, topWindow, storage }, () => {
+        registerTrustedDualSlotFrame(trustedIframe, 2);
+        subscribeDualSlotCharactersChanged(slotId => charSyncEvents.push(slotId));
+    });
+
+    await withMockBrowserGlobals({ isChildFrame: true, frameElement: trustedIframe, topWindow, storage }, async () => {
+        // 1. Structured Rust CommandError { NotFound: "..." } must NOT become Error("[object Object]")
+        await assert.rejects(
+            () => invoke('replace_character', { dto: { name: 'CardX' } }),
+            (err) => {
+                assert.equal(commandErrorStatus(err), 404);
+                assert.match(extractErrorText(err), /Character CardX not found/);
+                return true;
+            },
+        );
+
+        // 2. Cross-realm JS Error instance becomes a local Error instance with message & code intact
+        await assert.rejects(
+            () => invoke('broken_transport'),
+            (err) => {
+                assert.equal(err instanceof Error, true);
+                assert.equal(err.message, 'Transport failed');
+                assert.equal(err.code, 'E_IPC');
+                return true;
+            },
+        );
+
+        // 3. Cross-realm plain object args & options are adopted into window.top's Object/Uint8Array constructors
+        const offset = await invoke('stage_file_chunk', { data: 'QUJDRA==' }, {
+            headers: { 'file-path': '%2Fstaging%2Fcard.png', offset: '0' },
+        });
+        assert.equal(offset, 4);
+        assert.equal(capturedUploadPayload instanceof topWindow.Object, true);
+        assert.equal(capturedUploadOptions instanceof topWindow.Object, true);
+        assert.equal(capturedUploadOptions.headers instanceof topWindow.Object, true);
+
+        // 4. Model divergence tracking: character switch keeps modelDiverged=false; model change sets true; sync resets false
+        assert.equal(hasSecondarySlotDivergedModel(2), false);
+        syncSecondarySlotModelFromPrimary(2, {
+            main_api: 'openai',
+            oai_settings: { chat_completion_source: 'custom', custom_model: 'claude-sonnet-4-5' },
+        });
+        assert.equal(hasSecondarySlotDivergedModel(2), false);
+
+        saveSecondarySlotSettings(JSON.stringify({
+            active_character: 'CardB.png',
+            main_api: 'openai',
+            oai_settings: { chat_completion_source: 'custom', custom_model: 'claude-sonnet-4-5' },
+        }));
+        assert.equal(hasSecondarySlotDivergedModel(2), false);
+
+        saveSecondarySlotSettings(JSON.stringify({
+            active_character: 'CardB.png',
+            main_api: 'openai',
+            oai_settings: { chat_completion_source: 'custom', custom_model: 'deepseek-reasoner' },
+        }));
+        assert.equal(hasSecondarySlotDivergedModel(2), true);
+
+        syncSecondarySlotModelFromPrimary(2, {
+            main_api: 'openai',
+            oai_settings: { chat_completion_source: 'custom', custom_model: 'claude-sonnet-4-5' },
+        });
+        assert.equal(hasSecondarySlotDivergedModel(2), false);
+
+        // 5. Character catalog change broadcast
+        notifyDualSlotCharactersChanged();
+    });
+
+    assert.deepEqual(charSyncEvents, [2]);
 });
 

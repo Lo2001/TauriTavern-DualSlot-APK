@@ -1,4 +1,5 @@
-import { settings } from '../../../script.js';
+import { online_status, settings } from '../../../script.js';
+import { eventSource, event_types } from '../../events.js';
 import { isWindowPortrait } from '../../util/window-layout.js';
 import {
     isSecondaryDualSlot,
@@ -7,12 +8,17 @@ import {
     unregisterTrustedDualSlotFrame,
 } from '../../../tauri/main/kernel/dual-slot/dual-slot-identity.js';
 import { pushBackNavigationHandler } from '../../../tauri/main/services/back-navigation/back-handler-stack.js';
-import { syncSecondarySlotModelFromPrimary } from '../../../tauri/main/services/dual-slot/slot-settings-overlay-service.js';
+import {
+    hasSecondarySlotDivergedModel,
+    syncSecondarySlotModelFromPrimary,
+} from '../../../tauri/main/services/dual-slot/slot-settings-overlay-service.js';
 import {
     attachSlotTelemetryEvents,
     CHILD_HOOK_KEY,
+    installDualSlotSharedUxHooks,
     installSecondaryChildSlotRuntime,
     readLocalSlotSnapshot,
+    resolveCurrentModelLabel,
     truncateLabel,
 } from './dual-slot-telemetry.js';
 
@@ -278,13 +284,6 @@ function installPrimaryWorkspaceRuntime() {
         state.lastFocusedSlot = slotId;
         state.unreadBySlot[slotId] = false;
         renderUi();
-        if (slotId === 2) {
-            try {
-                state.frame?.contentWindow?.[CHILD_HOOK_KEY]?.focusInput?.();
-            } catch {
-                // Ignore focus errors during boot.
-            }
-        }
     }
 
     function handleAndroidBack() {
@@ -309,6 +308,9 @@ function installPrimaryWorkspaceRuntime() {
             state.collapsed = false;
             renderUi();
             return;
+        }
+        if (settings && typeof settings === 'object' && !hasSecondarySlotDivergedModel(2)) {
+            syncSecondarySlotModelFromPrimary(2, settings);
         }
         const frame = document.createElement('iframe');
         frame.id = 'tt-dual-slot-frame-2';
@@ -386,7 +388,11 @@ function installPrimaryWorkspaceRuntime() {
             return;
         }
         syncSecondarySlotModelFromPrimary(2, settings || {});
-        state.frame?.contentWindow?.location.reload();
+        if (state.frame) {
+            const reloadUrl = new URL(window.location.href);
+            reloadUrl.searchParams.set('tt_slot', '2');
+            state.frame.src = reloadUrl.toString();
+        }
     }
 
     launcher.addEventListener('click', (event) => {
@@ -473,7 +479,23 @@ function installPrimaryWorkspaceRuntime() {
 
     subscribeDualSlotTelemetry(applyIncomingSnapshot);
     const emitSlot1 = () => applyIncomingSnapshot(readLocalSlotSnapshot(1));
+    installDualSlotSharedUxHooks(emitSlot1);
     attachSlotTelemetryEvents(emitSlot1);
+    if (event_types.ONLINE_STATUS_CHANGED) {
+        eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => {
+            if (!state.open || online_status === 'no_connection' || hasSecondarySlotDivergedModel(2)) {
+                return;
+            }
+            if (settings && typeof settings === 'object') {
+                syncSecondarySlotModelFromPrimary(2, settings);
+            }
+            try {
+                state.frame?.contentWindow?.[CHILD_HOOK_KEY]?.reconnectFromPrimarySync?.(resolveCurrentModelLabel());
+            } catch {
+                // Ignore child reconnect errors while frame is still booting.
+            }
+        });
+    }
     emitSlot1();
 }
 

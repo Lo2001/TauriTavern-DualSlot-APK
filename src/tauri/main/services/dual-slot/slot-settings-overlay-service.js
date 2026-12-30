@@ -42,10 +42,31 @@ const MODEL_ONLY_KEYS = Object.freeze([
  * @typedef {{
  *   initialized: boolean;
  *   revision: number;
+ *   modelDiverged: boolean;
+ *   syncedModelSignature: string;
  *   settings: Record<string, unknown>;
  *   chatByAvatar: Record<string, string>;
  * }} SlotOverlayRecord
  */
+
+/**
+ * @param {Record<string, unknown>} source
+ * @returns {string}
+ */
+function computeModelSettingsSignature(source) {
+    /** @type {Record<string, unknown>} */
+    const picked = {};
+    for (const key of MODEL_ONLY_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(source, key)) {
+            picked[key] = source[key];
+        }
+    }
+    try {
+        return JSON.stringify(picked);
+    } catch {
+        return '';
+    }
+}
 
 /**
  * @param {number} slotId
@@ -63,6 +84,8 @@ function readSlotOverlay(slotId) {
     const fallback = {
         initialized: false,
         revision: 1,
+        modelDiverged: false,
+        syncedModelSignature: '',
         settings: {},
         chatByAvatar: {},
     };
@@ -81,6 +104,10 @@ function readSlotOverlay(slotId) {
             revision: typeof record.revision === 'number' && Number.isFinite(record.revision)
                 ? Math.max(1, Math.trunc(record.revision))
                 : 1,
+            modelDiverged: Boolean(record.modelDiverged),
+            syncedModelSignature: typeof record.syncedModelSignature === 'string'
+                ? record.syncedModelSignature
+                : '',
             settings: record.settings && typeof record.settings === 'object' && !Array.isArray(record.settings)
                 ? { .../** @type {Record<string, unknown>} */ (record.settings) }
                 : {},
@@ -154,6 +181,8 @@ export async function applySecondarySlotSettingsGet(rawBytes) {
         initialSettings.active_character = null;
         initialSettings.active_group = null;
         overlay.initialized = true;
+        overlay.modelDiverged = false;
+        overlay.syncedModelSignature = computeModelSettingsSignature(initialSettings);
         overlay.settings = initialSettings;
         writeSlotOverlay(slotId, overlay);
     }
@@ -187,6 +216,11 @@ export function saveSecondarySlotSettings(rawBodyText) {
         }
     }
 
+    const nextModelSignature = computeModelSettingsSignature(nextSettings);
+    if (overlay.syncedModelSignature && nextModelSignature !== overlay.syncedModelSignature) {
+        overlay.modelDiverged = true;
+    }
+
     overlay.initialized = true;
     overlay.revision += 1;
     overlay.settings = nextSettings;
@@ -197,6 +231,21 @@ export function saveSecondarySlotSettings(rawBodyText) {
         tauritavern_settings_revision: `dual-slot-${slotId}-rev-${overlay.revision}`,
         persona_errors: {},
     };
+}
+
+/**
+ * Returns whether the secondary slot has explicitly saved a model/API configuration
+ * different from the last configuration synced from the primary thread.
+ *
+ * @param {number} slotId
+ * @returns {boolean}
+ */
+export function hasSecondarySlotDivergedModel(slotId) {
+    if (slotId <= 1) {
+        return false;
+    }
+    const overlay = readSlotOverlay(slotId);
+    return Boolean(overlay.initialized && overlay.modelDiverged);
 }
 
 /**
@@ -211,12 +260,18 @@ export function syncSecondarySlotModelFromPrimary(slotId, primarySettings) {
         return;
     }
     const overlay = readSlotOverlay(slotId);
+    if (!overlay.initialized) {
+        overlay.settings.active_character = null;
+        overlay.settings.active_group = null;
+    }
     for (const key of MODEL_ONLY_KEYS) {
         if (Object.prototype.hasOwnProperty.call(primarySettings, key)) {
             overlay.settings[key] = primarySettings[key];
         }
     }
     overlay.initialized = true;
+    overlay.modelDiverged = false;
+    overlay.syncedModelSignature = computeModelSettingsSignature(overlay.settings);
     overlay.revision += 1;
     writeSlotOverlay(slotId, overlay);
 }

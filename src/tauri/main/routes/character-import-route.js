@@ -1,3 +1,4 @@
+import { notifyDualSlotCharactersChanged } from '../kernel/dual-slot/dual-slot-identity.js';
 import { assertCharacterAvatarFileName } from '../services/characters/character-identity.js';
 import { commandErrorStatus, getCommandErrorMessage } from '../../../scripts/util/command-error-utils.js';
 
@@ -79,6 +80,7 @@ export function registerCharacterImportRoute(router, context, { jsonResponse }) 
 
         const normalized = context.normalizeCharacter(imported.character);
         context.invalidateCharacterCache();
+        notifyDualSlotCharactersChanged();
         const fileName = String(normalized.avatar || '').replace(/\.png$/i, '');
 
         return jsonResponse({
